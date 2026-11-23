@@ -225,87 +225,196 @@ public:
 	// 检查图片背景是否有效加载
 	bool hasValidImage() const { return !m_imagePixmap.isNull(); }
 
-	// 绘制画布背景
-	// 说明：使用 tile 平铺方式替代逐点绘制，解决两大问题：
-	//   1. 大画布时范围问题：tile 不受 sceneRect 限制，可见区域都会被填满
-	//   2. 性能问题：tile 方案比逐点 drawPoint 快 10-100 倍
+	// -------------------------------------------------------------------
+	// drawBackground（override）—— 正常视口渲染
+	// -------------------------------------------------------------------
 	void drawBackground(QPainter* painter, const QRectF& rect) override
 	{
 		Q_UNUSED(rect);
-
-		// 关键：获取当前可见的完整场景矩形（不受传入 rect 限制）
-		// mapToScene(viewport()->rect()) 是视口四个角映射到场景坐标的矩形
 		QPolygonF visiblePoly = mapToScene(viewport()->rect());
 		QRectF visibleRect = visiblePoly.boundingRect();
-
-		// 扩展一个网格外边缘，避免边缘闪烁
 		const int margin = 200;
-		QRectF drawArea = visibleRect.adjusted(-margin, -margin, margin, margin);
-
-		// 1) 纯色背景
-		painter->fillRect(drawArea, m_backgroundColor);
-
-		// 2) 根据当前缩放决定是否叠加装饰
 		qreal scale = transform().m11();
-		if (scale < 0.15) {
-			// 缩放过小时不画装饰（避免过密的视觉混乱）
-			return;
-		}
+		bool drawDeco = (scale >= 0.15);  // 缩放过小时装饰太密，不画
+		drawBackgroundTo(painter,
+			visibleRect.adjusted(-margin, -margin, margin, margin), drawDeco);
+	}
+
+	// -------------------------------------------------------------------
+	// drawBackgroundTo —— 公共背景绘制（无状态，可被 render 管线调用）
+	// -------------------------------------------------------------------
+	void drawBackgroundTo(QPainter* painter, const QRectF& sceneRect,
+		bool drawDecorations = true) const
+	{
+		if (!painter) return;
+		if (sceneRect.isEmpty()) return;
+
+		// 1) 纯色背景（总是画）
+		painter->fillRect(sceneRect, m_backgroundColor);
+
+		if (!drawDecorations) return;
 
 		painter->save();
 		painter->setRenderHint(QPainter::Antialiasing, false);
 
 		if (m_backgroundStyle == BackgroundStyle::Image) {
 			// === 图片背景 ===
-			if (m_imagePixmap.isNull()) {
-				painter->restore();
-				return;
-			}
-
-			if (m_imageMode == ImageMode::Tiled) {
-				// 平铺：以 tile 尺寸对齐到原点，保证滚动时图片连续
-				int tw = qMax(1, m_imagePixmap.width());
-				int th = qMax(1, m_imagePixmap.height());
-				int startX = static_cast<int>(std::floor(drawArea.left() / tw)) * tw;
-				int startY = static_cast<int>(std::floor(drawArea.top() / th)) * th;
-				int endX = static_cast<int>(drawArea.right());
-				int endY = static_cast<int>(drawArea.bottom());
-				for (int y = startY; y < endY; y += th) {
-					for (int x = startX; x < endX; x += tw) {
-						painter->drawPixmap(QPointF(x, y), m_imagePixmap);
+			if (!m_imagePixmap.isNull()) {
+				if (m_imageMode == ImageMode::Tiled) {
+					int tw = qMax(1, m_imagePixmap.width());
+					int th = qMax(1, m_imagePixmap.height());
+					int startX = static_cast<int>(std::floor(sceneRect.left() / tw)) * tw;
+					int startY = static_cast<int>(std::floor(sceneRect.top() / th)) * th;
+					int endX = static_cast<int>(sceneRect.right());
+					int endY = static_cast<int>(sceneRect.bottom());
+					for (int y = startY; y < endY; y += th) {
+						for (int x = startX; x < endX; x += tw) {
+							painter->drawPixmap(QPointF(x, y), m_imagePixmap);
+						}
 					}
+				} else {
+					painter->drawPixmap(sceneRect, m_imagePixmap,
+						QRectF(0, 0, m_imagePixmap.width(), m_imagePixmap.height()));
 				}
-			} else {
-				// 拉伸：铺满整个可见场景区域
-				painter->drawPixmap(drawArea, m_imagePixmap,
-					QRectF(0, 0, m_imagePixmap.width(), m_imagePixmap.height()));
 			}
 		} else {
-			// === 点阵 / 网格：用缓存的 tile 平铺 ===
+			// === 点阵 / 网格 ===
 			if (m_cachedTile.isNull()) {
-				buildBackgroundTile();
+				// const_cast：buildBackgroundTile 会写 m_cachedTile
+				const_cast<WarRoomView*>(this)->buildBackgroundTile();
 			}
-			if (m_cachedTile.isNull()) {
-				painter->restore();
-				return;
-			}
-
-			// 对齐到 tile 边界（与场景坐标 (0,0) 对齐，确保滚动时图案保持连续）
-			int tw = m_cachedTile.width();
-			int th = m_cachedTile.height();
-			int startX = static_cast<int>(std::floor(drawArea.left() / tw)) * tw;
-			int startY = static_cast<int>(std::floor(drawArea.top() / th)) * th;
-			int endX = static_cast<int>(std::ceil(drawArea.right()));
-			int endY = static_cast<int>(std::ceil(drawArea.bottom()));
-
-			for (int y = startY; y < endY; y += th) {
-				for (int x = startX; x < endX; x += tw) {
-					painter->drawPixmap(QPointF(x, y), m_cachedTile);
+			if (!m_cachedTile.isNull()) {
+				int tw = m_cachedTile.width();
+				int th = m_cachedTile.height();
+				int startX = static_cast<int>(std::floor(sceneRect.left() / tw)) * tw;
+				int startY = static_cast<int>(std::floor(sceneRect.top() / th)) * th;
+				int endX = static_cast<int>(std::ceil(sceneRect.right()));
+				int endY = static_cast<int>(std::ceil(sceneRect.bottom()));
+				for (int y = startY; y < endY; y += th) {
+					for (int x = startX; x < endX; x += tw) {
+						painter->drawPixmap(QPointF(x, y), m_cachedTile);
+					}
 				}
 			}
 		}
 
 		painter->restore();
+	}
+
+	// -------------------------------------------------------------------
+	// inRenderMode —— 查询当前是否处于离屏渲染（截图/PDF 导出）
+	// 下游 item（NodeGraphicsItem 等）在 paint() 里调这个来决定是否走
+	// viewport 专用的 pixmap 缓存优化。
+	// -------------------------------------------------------------------
+	bool inRenderMode() const { return m_inRenderMode; }
+
+	// -------------------------------------------------------------------
+	// estimateRenderInfo —— 预估 renderToImage 将分配的内存和输出尺寸
+	// 供调用方在真正 render 之前决定要不要警告用户或拒绝导出
+	// 返回结构体：{ outW, outH, pixelCount, bytes }
+	// -------------------------------------------------------------------
+	struct RenderEstimate {
+		int outW = 0;       // 输出物理像素宽
+		int outH = 0;       // 输出物理像素高
+		qint64 pixelCount = 0;
+		qint64 bytes = 0;   // QImage 预估内存（ARGB32 = 4 字节/像素）
+		bool valid = false;  // 输入有效
+		bool exceedsMax = false;
+	};
+
+	RenderEstimate estimateRenderInfo(QRectF sceneRect, qreal dpiScale = 2.0) const
+	{
+		RenderEstimate info;
+		if (!sceneRect.isValid() || sceneRect.isEmpty() || !scene()) return info;
+
+		constexpr qreal kPadding = 50.0;
+		sceneRect.adjust(-kPadding, -kPadding, kPadding, kPadding);
+
+		if (dpiScale < 0.5) dpiScale = 0.5;
+		if (dpiScale > 8.0) dpiScale = 8.0;
+
+		info.outW = static_cast<int>(sceneRect.width() * dpiScale + 0.5);
+		info.outH = static_cast<int>(sceneRect.height() * dpiScale + 0.5);
+		info.pixelCount = (qint64)info.outW * info.outH;
+		info.bytes = info.pixelCount * 4;  // ARGB32 = 4 字节/像素
+		info.valid = info.outW > 0 && info.outH > 0;
+
+		constexpr qint64 kMaxPixels = 200'000'000;
+		info.exceedsMax = info.pixelCount > kMaxPixels;
+		return info;
+	}
+
+	// -------------------------------------------------------------------
+	// renderToImage —— 将指定场景区域渲染为 QImage
+	// -------------------------------------------------------------------
+	QImage renderToImage(QRectF sceneRect, qreal dpiScale = 2.0) const
+	{
+		// 防呆：区域无效
+		if (!sceneRect.isValid() || sceneRect.isEmpty() || !scene()) {
+			return {};
+		}
+
+		// 四周加 50px padding
+		constexpr qreal kPadding = 50.0;
+		sceneRect.adjust(-kPadding, -kPadding, kPadding, kPadding);
+
+		if (dpiScale < 0.5) dpiScale = 0.5;
+		if (dpiScale > 8.0) dpiScale = 8.0;
+
+		// 物理像素尺寸
+		int outW = static_cast<int>(sceneRect.width() * dpiScale + 0.5);
+		int outH = static_cast<int>(sceneRect.height() * dpiScale + 0.5);
+
+		// 防极端情况：最大 ~5 亿物理像素（≈ 2 GB QImage）
+		// 这个值是 QImage ARGB32 的理论极限（~5.3 亿），只作为兜底
+		// 超过 200M 像素的"是否继续"由调用方（MainWindow 层的 estimateRenderInfo）
+		// 弹警告让用户决定——不能在这里硬拒，否则用户同意了也被 return null
+		constexpr qint64 kHardMaxPixels = 500'000'000;
+		if (outW <= 0 || outH <= 0 || (qint64)outW * outH > kHardMaxPixels) {
+			return {};
+		}
+
+		// 关键：置位 render 模式标志——下游 NodeGraphicsItem::paint() 通过
+		// inRenderMode() 能正确识别当前是离屏渲染，从而跳过 pixmap 缓存、
+		// 直接 drawContents，避免缓存 DPR 与 render painter 叠加导致糊字。
+		m_inRenderMode = true;
+
+		// 用 RAII 确保异常/早退时也能复位
+		struct RenderModeGuard {
+			bool& flag;
+			~RenderModeGuard() { flag = false; }
+		} guard{ m_inRenderMode };
+
+		// 关键设计：给 QImage 设 devicePixelRatioF = dpiScale，
+		// 让 painter 继承这个 DPR。这样：
+		//   1. Qt 文字渲染感知到 DPR 后，font hinting / AA 会用 dpiScale 倍的精细度
+		//   2. painter 逻辑坐标 = 场景坐标，1 逻辑单位 = dpiScale 物理像素
+		//   3. scene()->render 内部算出来的 scale 就是 1.0（不靠 scale 放大，靠 DPR 提升密度）
+		QImage image(outW, outH, QImage::Format_ARGB32);
+		image.fill(Qt::transparent);
+		image.setDevicePixelRatio(dpiScale);
+
+		QPainter painter(&image);
+		painter.setRenderHint(QPainter::Antialiasing, true);
+		painter.setRenderHint(QPainter::TextAntialiasing, true);
+		painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+
+		// 步骤 1：手动画背景
+		// drawBackgroundTo 用 sceneRect 坐标平铺，painter 上先加平移把负数坐标搬到 (0,0)
+		painter.setTransform(QTransform::fromTranslate(-sceneRect.left(), -sceneRect.top()));
+		drawBackgroundTo(&painter, sceneRect, /*drawDecorations=*/true);
+
+		// 步骤 2：让 scene 把所有 item 画到 image 上
+		// resetTransform 让 render 自己算 transform：
+		//   targetRect.size() = sourceRect.size() → scale = 1.0
+		//   只做平移把场景原点搬到 image 逻辑原点
+		painter.resetTransform();
+		scene()->render(&painter,
+			QRectF(0, 0, sceneRect.width(), sceneRect.height()),
+			sceneRect);
+
+		painter.end();
+		return image;
 	}
 
 	warroom::Point2D getViewCenter() const {
@@ -701,6 +810,37 @@ private:
 	}
 
 	double m_currentScale = 1.0;
+
+	// ------------------------------------------------------------------
+	// m_inRenderMode —— 是否处于"离屏渲染"（截图/PDF 导出）而非视口正常绘制
+	//
+	// 为什么 WarRoomView 需要持有这个标志？
+	//   QGraphicsScene::render(QPainter*, target, source) 会让所有 item 的 paint()
+	//   被调用来绘制到离屏的 QImage/QPrinter 上，但它不会改变 scene 与 view 的
+	//   关联关系——scene()->views() 仍返回正常挂着的 view，viewport() 也还在。
+	//   这导致任何通过 scene()->views() 或 viewport() 来判断"当前是不是 render"
+	//   的代码（比如 NodeGraphicsItem 的 pixmap 缓存判断）都会失效。
+	//
+	//   所以唯一可靠的方式：由发起 render 的 WarRoomView 自己维护这个标志，
+	//   在 renderToImage() 开头置 true、结尾置 false。下游 NodeGraphicsItem /
+	//   LinkGraphicsItem / 背景绘制 都通过 view()->inRenderMode() 来查询。
+	//
+	// 为什么这个位置合适（WarRoomView 持有，而不是 scene 或全局变量）？
+	//   1. renderToImage() 是 WarRoomView 的成员函数，自然知道自己在做什么；
+	//   2. 一个 scene 可以挂多个 view（当前项目实际只有一个），每个 view 各自
+	//      独立 render 互不干扰——标志跟着 view 走最安全；
+	//   3. NodeGraphicsItem/LinkGraphicsItem 能拿到 scene()->views().first()，
+	//      就能查到这个标志，不需要全局搜索。
+	//
+	// 该标志目前被谁读取？
+	//   NodeGraphicsItem::paint() —— render 模式下跳过 pixmap 缓存，直接
+	//   drawContents，避免缓存 DPR 与 render painter 叠加导致的糊字。
+	//
+	// mutable 原因：renderToImage() 被声明为 const（它在语义上确实只读外部
+	// 数据），但需要在内部临时置位标志，所以 mutable 保证 const 函数可写。
+	// ------------------------------------------------------------------
+	mutable bool m_inRenderMode = false;
+
 	bool m_middleButtonPressed = false;
 	QPoint m_lastPanPos;
 	QColor m_backgroundColor;

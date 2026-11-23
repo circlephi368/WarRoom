@@ -24,6 +24,7 @@
 #include <QCoreApplication>
 #include <QSettings>
 #include <QSet>
+#include <QStringList>
 #include <QHBoxLayout>
 #include <QVBoxLayout>
 #include <QFormLayout>
@@ -44,6 +45,8 @@
 #include <QToolButton>
 #include <QTimer>
 #include <QFrame>
+#include <QClipboard>
+
 
 // 项目核心 - 命令
 #include "core/command/add_link_command.h"
@@ -154,6 +157,18 @@ WarRoomMainWindow::WarRoomMainWindow(QWidget* parent)
 	// 初始化焦点指示器
 	m_highlightOverlay->setFocusState(FocusState::CanvasFocus);
 	updateCanvasAreaForOverlay();
+
+	// ---- 创建浮层搜索面板（Ctrl+H）----
+	// parent 为 m_centralContainer：和 HighlightOverlay 同层，raise() 后在其之上
+	m_searchPanel = new SearchPanel(&m_model, m_centralContainer);
+	m_searchPanel->raise();
+	m_searchPanel->hide();  // 初始隐藏，等待 Ctrl+H 打开
+
+	// 连接搜索面板的导航请求
+	// 注意：navigateToNode 默认第二参数 zoomIfFar=true，这里用 lambda 显式传入，
+	// 因为 Qt 新式 connect 不考虑默认参数值（编译期只看函数签名）
+	connect(m_searchPanel, &SearchPanel::navigateToNodeRequested,
+		this, [this](const std::string& nodeId) { navigateToNode(nodeId, true); });
 
 	// 用户拖动/滚轮时中止相机动画
 	connect(m_view, &WarRoomView::userPanStarted,
@@ -291,6 +306,7 @@ void WarRoomMainWindow::createLinkBetweenNodes(const std::string& fromId, int fr
 		auto* linkItem = new LinkGraphicsItem(newLinkId, &m_model);
 		setupLinkItemConnections(linkItem);
 		m_scene->addItem(linkItem);
+		m_linkItems.insert(QString::fromStdString(newLinkId), linkItem);
 	}
 }
 
@@ -370,6 +386,9 @@ void WarRoomMainWindow::setupLinkItemConnections(LinkGraphicsItem* linkItem)
 		this, &WarRoomMainWindow::onLinkLabelEditRequested);
 	connect(linkItem, &LinkGraphicsItem::colorChangeRequested,
 		this, &WarRoomMainWindow::onLinkColorChangeRequested);
+	// 连接线导航：右键菜单跳转 / 双击跳转 → 复用统一导航入口
+	connect(linkItem, &LinkGraphicsItem::navigateToNodeRequested,
+		this, &WarRoomMainWindow::navigateToNode);
 }
 
 void WarRoomMainWindow::createNodeAndLink(const std::string& fromId, int fromEdge, QPointF scenePos)
@@ -451,6 +470,7 @@ void WarRoomMainWindow::createNodeAndLink(const std::string& fromId, int fromEdg
 			auto* linkItem = new LinkGraphicsItem(newLinkId, &m_model);
 			setupLinkItemConnections(linkItem);
 			m_scene->addItem(linkItem);
+			m_linkItems.insert(QString::fromStdString(newLinkId), linkItem);
 		}
 	}
 
@@ -1336,11 +1356,15 @@ void WarRoomMainWindow::populateFromModel()
 	using warroom::WarNode;
 	using warroom::Uuid;
 
+	// 场景被重建，旧的连线映射已失效
+	m_linkItems.clear();
+
 	// ---- 从模型读取连线，创建 LinkGraphicsItem ----
 	for (const auto& [linkId, link] : m_model.getAllLinks()) {
 		auto* linkItem = new LinkGraphicsItem(linkId, &m_model);
 		setupLinkItemConnections(linkItem);
 		m_scene->addItem(linkItem);
+		m_linkItems.insert(QString::fromStdString(linkId), linkItem);
 	}
 
 	// ---- 递归创建节点图形项 ----
@@ -1401,10 +1425,12 @@ void WarRoomMainWindow::rebuildFromModel()
 	addNodeRecursive(m_model.getDocumentRootId());
 
 	// 添加连线图形项
+	m_linkItems.clear();
 	for (const auto& [linkId, link] : m_model.getAllLinks()) {
 		auto* linkItem = new LinkGraphicsItem(linkId, &m_model);
 		setupLinkItemConnections(linkItem);
 		m_scene->addItem(linkItem);
+		m_linkItems.insert(QString::fromStdString(linkId), linkItem);
 	}
 
 	refreshAllLinksZValue();
@@ -1423,6 +1449,7 @@ void WarRoomMainWindow::clearScene()
 		}
 	}
 	m_nodeItems.clear();
+	m_linkItems.clear();
 
 	// 最后清空场景
 	m_scene->clear();
@@ -1543,7 +1570,8 @@ void WarRoomMainWindow::onNodeMoved(const std::string& nodeId, float newX, float
 		m_model.updateAbsolutePositionRecursive(childId);
 	}
 	updateSubtreePositionRecursive(nodeId);
-	refreshLinks();
+	// 拖动过程中只更新与自身（含子树）相连的连线，避免全量遍历场景
+	refreshLinksForNode(nodeId);
 }
 
 void WarRoomMainWindow::onNodeMoveFinished(const std::string& nodeId,
@@ -1649,7 +1677,8 @@ void WarRoomMainWindow::onNodeSizeChanged(const std::string& nodeId,
 		node->width = newWidth;
 		node->height = newHeight;
 	}
-	refreshLinks();
+	// 尺寸变化只影响与自身相连的连线（不影响子节点位置）
+	refreshLinksForNode(nodeId, false);
 }
 
 void WarRoomMainWindow::onNodeResizeFinished(const std::string& nodeId,
@@ -1675,6 +1704,25 @@ void WarRoomMainWindow::keyPressEvent(QKeyEvent* event)
 	qDebug() << "[KEYDBG] MainWindow::keyPressEvent key =" << event->key()
 		<< "modifiers =" << event->modifiers()
 		<< "focusWidget =" << QApplication::focusWidget();
+
+	// 框选模式的键盘拦截：Enter 确认 / Esc 退出
+	if (m_screenshotModeActive) {
+		switch (event->key()) {
+		case Qt::Key_Return:
+		case Qt::Key_Enter:
+			onScreenshotConfirm();
+			event->accept();
+			return;
+		case Qt::Key_Escape:
+			exitScreenshotMode();
+			event->accept();
+			return;
+		default:
+			// 其他键（WASD/方向键滚轮等）交给 WarRoomView 正常处理
+			break;
+		}
+	}
+
 	QMainWindow::keyPressEvent(event);
 }
 
@@ -1772,29 +1820,94 @@ void WarRoomMainWindow::syncAllItemsFromModel()
 
 void WarRoomMainWindow::refreshLinks()
 {
-	QList<QGraphicsItem*> itemsToRemove;
+	// 只遍历已登记的连线图形项，避免每次交互都全量遍历场景（O(场景图元数)）
+	QStringList staleKeys;
 
-	for (QGraphicsItem* item : m_scene->items()) {
-		if (auto* linkItem = dynamic_cast<LinkGraphicsItem*>(item)) {
-			if (!m_model.getLink(linkItem->linkId())) {
-				itemsToRemove.append(item);
-			}
-			else {
-				linkItem->updatePositions();
-			}
+	for (auto it = m_linkItems.begin(); it != m_linkItems.end(); ++it) {
+		LinkGraphicsItem* linkItem = it.value();
+		if (!linkItem) {
+			staleKeys.append(it.key());
+			continue;
+		}
+		if (!m_model.getLink(linkItem->linkId())) {
+			m_scene->removeItem(linkItem);
+			delete linkItem;
+			staleKeys.append(it.key());
+		}
+		else {
+			linkItem->updatePositions();
 		}
 	}
 
-	for (QGraphicsItem* item : itemsToRemove) {
-		m_scene->removeItem(item);
-		delete item;
+	for (const QString& key : staleKeys) {
+		m_linkItems.remove(key);
+	}
+
+	// 为模型中存在、但 m_linkItems 中尚未登记的连线创建图形项。
+	// 典型场景：撤销/重做后连线被重新放回模型，需要重建对应的 QGraphicsItem。
+	const auto& allLinks = m_model.getAllLinks();
+	for (const auto& kv : allLinks) {
+		const warroom::Uuid& linkId = kv.first;
+		QString qid = QString::fromStdString(linkId);
+		if (m_linkItems.contains(qid)) continue;
+
+		LinkGraphicsItem* linkItem = new LinkGraphicsItem(linkId, &m_model);
+		setupLinkItemConnections(linkItem);
+		m_scene->addItem(linkItem);
+		m_linkItems.insert(qid, linkItem);
+	}
+}
+
+void WarRoomMainWindow::refreshLinksForNode(const std::string& nodeId, bool includeDescendants)
+{
+	// 收集受影响的节点集合：节点自身，及（可选）其整棵子树
+	QSet<QString> affected;
+	std::function<void(const std::string&)> collect =
+		[&](const std::string& id) {
+		affected.insert(QString::fromStdString(id));
+		if (!includeDescendants) return;
+
+		const warroom::WarNode* node = m_model.getNode(id);
+		if (!node) return;
+		for (const auto& childId : node->children_ids) {
+			if (!affected.contains(QString::fromStdString(childId))) {
+				collect(childId);
+			}
+		}
+	};
+	collect(nodeId);
+	if (affected.isEmpty()) return;
+
+	// 只更新与受影响节点相连的连线
+	for (auto it = m_linkItems.constBegin(); it != m_linkItems.constEnd(); ++it) {
+		LinkGraphicsItem* linkItem = it.value();
+		if (!linkItem) continue;
+
+		const warroom::WarLink* link = m_model.getLink(linkItem->linkId());
+		if (!link) continue;   // 失效连线交由 refreshLinks() 统一清理
+
+		bool matched = false;
+		auto check = [&](const warroom::Anchor* a) {
+			if (matched || !a || a->anchor_type != warroom::AnchorType::Node) return;
+			const auto* na = dynamic_cast<const warroom::NodeAnchor*>(a);
+			if (na && affected.contains(QString::fromStdString(na->node_id))) {
+				matched = true;
+			}
+		};
+		check(link->start_anchor.get());
+		check(link->end_anchor.get());
+		for (const auto& wp : link->waypoints) check(wp.get());
+
+		if (matched) {
+			linkItem->updatePositions();
+		}
 	}
 }
 
 void WarRoomMainWindow::refreshAllLinksZValue()
 {
-	for (QGraphicsItem* item : m_scene->items()) {
-		if (auto* linkItem = dynamic_cast<LinkGraphicsItem*>(item)) {
+	for (auto it = m_linkItems.constBegin(); it != m_linkItems.constEnd(); ++it) {
+		if (LinkGraphicsItem* linkItem = it.value()) {
 			linkItem->updateZValueFromNodes();
 		}
 	}
@@ -2658,6 +2771,28 @@ void WarRoomMainWindow::setupCustomUi()
 		m_deleteAction->setShortcut(QKeySequence::Delete);
 		connect(m_deleteAction, &QAction::triggered, this, &WarRoomMainWindow::deleteSelectedNode);
 	}
+	if (!m_searchAction) {
+		m_searchAction = new QAction("搜索节点文本", this);
+		m_searchAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_H));
+		m_searchAction->setShortcutContext(Qt::ApplicationShortcut);  // 任何焦点下都能触发
+		connect(m_searchAction, &QAction::triggered, this, &WarRoomMainWindow::showSearchPanel);
+		addAction(m_searchAction);  // 必须注册到主窗口才能收到快捷键
+	}
+	if (!m_exportPngAction) {
+		m_exportPngAction = new QAction("全场景导出 PNG", this);
+		m_exportPngAction->setShortcut(QKeySequence(Qt::Key_F11));
+		m_exportPngAction->setShortcutContext(Qt::ApplicationShortcut);
+		connect(m_exportPngAction, &QAction::triggered, this, &WarRoomMainWindow::exportFullSceneAsPng);
+		addAction(m_exportPngAction);
+	}
+
+	if (!m_screenshotAction) {
+		m_screenshotAction = new QAction("框选截图", this);
+		m_screenshotAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_P));
+		m_screenshotAction->setShortcutContext(Qt::ApplicationShortcut);
+		connect(m_screenshotAction, &QAction::triggered, this, &WarRoomMainWindow::enterScreenshotMode);
+		addAction(m_screenshotAction);
+	}
 
 	// 普通按钮样式（QPushButton）
 	QString btnStyle = R"(
@@ -3321,26 +3456,9 @@ void WarRoomMainWindow::onTodoItemFocused(const std::string& nodeId)
 
 void WarRoomMainWindow::onTodoItemDoubleClicked(const std::string& nodeId)
 {
-	// 双击聚焦：平滑居中并在缩放过小时放大到 0.6（与左侧边栏双击逻辑一致）
-	auto it = m_nodeItems.find(QString::fromStdString(nodeId));
-	if (it != m_nodeItems.end()) {
-		auto* item = it.value();
-		float currentZoom = m_view->getZoomLevel();
-		float targetZoom = (currentZoom < 0.5f) ? 0.6f : currentZoom;
-
-		if (m_cameraAnimator) {
-			QRectF itemRect = item->mapToScene(item->boundingRect()).boundingRect();
-			m_cameraAnimator->focusOn(itemRect.center(), targetZoom);
-		} else {
-			m_view->centerOn(item);
-			if (currentZoom < 0.5f) {
-				warroom::Point2D center = m_view->getViewCenter();
-				m_view->setViewCenter(center, 0.6f);
-			}
-		}
-
-		m_todoSidebar->selectItem(nodeId);
-	}
+	// 双击聚焦：平滑居中并在缩放过小时放大（与侧边栏双击逻辑一致，复用 navigateToNode）
+	navigateToNode(nodeId, true);
+	m_todoSidebar->selectItem(nodeId);
 	showNodeHighlight(nodeId, false);  // 右侧栏
 }
 
@@ -3372,11 +3490,8 @@ void WarRoomMainWindow::onToggleTodoSidebar()
 // ============================================================
 void WarRoomMainWindow::onSidebarNodeFocused(const std::string& nodeId)
 {
-	// 只居中视图使节点可见，不修改画布节点的选中状态
-	auto it = m_nodeItems.find(QString::fromStdString(nodeId));
-	if (it != m_nodeItems.end()) {
-		focusNodeAnimated(it.value());
-	}
+	// 只平滑居中视图使节点可见，不主动改缩放，不修改画布节点的选中状态
+	navigateToNode(nodeId, false);
 	m_sidebar->selectNode(nodeId);
 	showNodeHighlight(nodeId, true);  // 左侧栏
 }
@@ -3402,29 +3517,9 @@ void WarRoomMainWindow::onToggleSidebarCollapse()
 
 void WarRoomMainWindow::onSidebarNodeDoubleClicked(const std::string& nodeId)
 {
-	// 双击聚焦：平滑居中并适当放大
-	auto it = m_nodeItems.find(QString::fromStdString(nodeId));
-	if (it != m_nodeItems.end()) {
-		auto* item = it.value();
-		// 双击时如果当前缩放过小，强制目标缩放为 0.6
-		float currentZoom = m_view->getZoomLevel();
-		float targetZoom = (currentZoom < 0.5f) ? 0.6f : currentZoom;
-
-		// 聚焦到节点中心
-		if (m_cameraAnimator) {
-			// 直接用 item 的中心点 + 指定缩放
-			QRectF itemRect = item->mapToScene(item->boundingRect()).boundingRect();
-			m_cameraAnimator->focusOn(itemRect.center(), targetZoom);
-		} else {
-			m_view->centerOn(item);
-			if (currentZoom < 0.5f) {
-				warroom::Point2D center = m_view->getViewCenter();
-				m_view->setViewCenter(center, 0.6f);
-			}
-		}
-
-		m_sidebar->selectNode(nodeId);
-	}
+	// 双击聚焦：平滑居中并在缩放过小时放大，跳转感更强
+	navigateToNode(nodeId, true);
+	m_sidebar->selectNode(nodeId);
 	showNodeHighlight(nodeId, true);  // 左侧栏
 }
 
@@ -3438,6 +3533,31 @@ void WarRoomMainWindow::focusNodeAnimated(NodeGraphicsItem* item)
 		m_cameraAnimator->focusOn(item);
 	} else if (m_view) {
 		m_view->centerOn(item);
+	}
+}
+
+void WarRoomMainWindow::navigateToNode(const std::string& nodeId, bool zoomIfFar)
+{
+	auto it = m_nodeItems.find(QString::fromStdString(nodeId));
+	if (it == m_nodeItems.end()) return;
+
+	NodeGraphicsItem* item = it.value();
+	if (!item) return;
+
+	if (!m_cameraAnimator) {
+		m_view->centerOn(item);
+		return;
+	}
+
+	if (zoomIfFar) {
+		// 聚焦+放大模式：缩放过小时主动放大到 0.6，让跳转感更强
+		float currentZoom = m_view->getZoomLevel();
+		float targetZoom = (currentZoom < 0.5f) ? 0.6f : currentZoom;
+		QRectF itemRect = item->mapToScene(item->boundingRect()).boundingRect();
+		m_cameraAnimator->focusOn(itemRect.center(), targetZoom);
+	} else {
+		// 平滑聚焦模式：不主动改缩放，节点过大时 CameraAnimator 内部会自动缩小
+		m_cameraAnimator->focusOn(item);
 	}
 }
 
@@ -3479,6 +3599,250 @@ void WarRoomMainWindow::showNodeHighlight(const std::string& nodeId, bool fromLe
 	m_highlightOverlay->syncGeometry();
 	m_highlightOverlay->raise();
 	m_highlightOverlay->showHighlight(containerPos, nodeItem, m_view, fromLeft);
+}
+
+void WarRoomMainWindow::showSearchPanel()
+{
+	if (!m_searchPanel) return;
+
+	// 从简处理：已显示 → 关闭；未显示 → 打开（重置位置、清空搜索）
+	if (m_searchPanel->isVisible()) {
+		m_searchPanel->closePanel();
+		return;
+	}
+
+	// 在 m_centralContainer 中央弹出
+	m_searchPanel->openAt();
+}
+
+void WarRoomMainWindow::exportFullSceneAsPng()
+{
+	if (!m_scene || !m_view) return;
+
+	QRectF sceneRect = m_scene->itemsBoundingRect();
+	if (sceneRect.isEmpty()) {
+		QMessageBox::information(this, QStringLiteral("导出图片"),
+			QStringLiteral("当前白板为空，没有内容可导出。"));
+		return;
+	}
+
+	// 预估资源消耗，超限则警告让用户决定是否继续
+	const qreal dpiScale = 2.0;
+	auto info = m_view->estimateRenderInfo(sceneRect, dpiScale);
+	if (info.exceedsMax) {
+		const QString memStr = info.bytes >= 1024 * 1024 * 1024
+			? QStringLiteral("~%1 GB").arg(info.bytes / (1024.0 * 1024.0 * 1024.0), 0, 'f', 1)
+			: QStringLiteral("~%1 MB").arg(info.bytes / (1024.0 * 1024.0), 0, 'f', 0);
+		auto ret = QMessageBox::warning(this, QStringLiteral("导出图片"),
+			QStringLiteral("导出区域过大，预估将分配 <b>%1 内存</b>（%2×%3 物理像素）。<br>"
+				"导出过程可能较慢，且在内存不足时会失败或崩溃。<br>"
+				"<br>建议：缩小截图区域，或降低分辨率（1x）。<br>"
+				"<br><b>确定要继续吗？</b>")
+			.arg(memStr).arg(info.outW).arg(info.outH),
+			QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+		if (ret != QMessageBox::Yes) return;
+	}
+
+	QImage image = m_view->renderToImage(sceneRect, dpiScale);
+	if (image.isNull()) {
+		QMessageBox::warning(this, QStringLiteral("导出图片"),
+			QStringLiteral("导出失败：区域过大或内部错误。"));
+		return;
+	}
+
+	// 弹保存对话框（支持 PNG / JPEG）
+	QString defaultName = QStringLiteral("board.png");
+	QString selectedFilter;
+	QString savePath = QFileDialog::getSaveFileName(this,
+		QStringLiteral("导出为图片"),
+		defaultName,
+		QStringLiteral("PNG 图片 (*.png);;JPEG 图片 (*.jpg)"),
+		&selectedFilter);
+
+	if (savePath.isEmpty()) return;
+
+	// 根据过滤器判断格式
+	QString format = "PNG";
+	if (selectedFilter.contains("jpg", Qt::CaseInsensitive)) {
+		format = "JPEG";
+		if (!savePath.endsWith(".jpg", Qt::CaseInsensitive)
+			&& !savePath.endsWith(".jpeg", Qt::CaseInsensitive)) {
+			savePath += ".jpg";
+		}
+	} else {
+		if (!savePath.endsWith(".png", Qt::CaseInsensitive)) {
+			savePath += ".png";
+		}
+	}
+
+	// JPEG 用质量 90（几乎无损但比 PNG 小）
+	bool ok;
+	if (format == "JPEG") {
+		ok = image.save(savePath, format.toUtf8().constData(), 90);
+	} else {
+		ok = image.save(savePath, "PNG");
+	}
+
+	if (ok) {
+		showMessage(QStringLiteral("已保存 %1：%2 （%3×%4 px）")
+			.arg(format).arg(QFileInfo(savePath).fileName())
+			.arg(image.width()).arg(image.height()));
+	} else {
+		QMessageBox::critical(this, QStringLiteral("导出图片"),
+			QStringLiteral("保存失败，请检查目标路径是否有写入权限。"));
+	}
+}
+
+// --------------------------------------------------------------------------
+// 框选截图模式
+// --------------------------------------------------------------------------
+void WarRoomMainWindow::enterScreenshotMode()
+{
+	if (!m_scene || !m_view || m_screenshotModeActive) return;
+
+	// 1. 保存所有现有 item 的 flags 并禁用交互
+	// （让用户只能拖 ScreenshotRectItem，不能误触真实节点）
+	m_savedItemFlags.clear();
+	const auto items = m_scene->items();
+	for (QGraphicsItem* item : items) {
+		m_savedItemFlags.push_back({item, item->flags()});
+		item->setFlag(QGraphicsItem::ItemIsSelectable, false);
+		item->setFlag(QGraphicsItem::ItemIsMovable, false);
+	}
+
+	// 2. 创建临时 ScreenshotRectItem，放到当前视口中心的场景坐标
+	QPointF centerInScene = m_view->mapToScene(m_view->viewport()->rect().center());
+	m_screenshotRect = new ScreenshotRectItem();
+	m_screenshotRect->setPos(centerInScene - QPointF(ScreenshotRectItem::kDefaultW / 2,
+		ScreenshotRectItem::kDefaultH / 2));
+	m_screenshotRect->setSelected(true);
+	m_screenshotRect->setFlag(QGraphicsItem::ItemIsMovable, true);  // 启用内部拖动
+	m_scene->addItem(m_screenshotRect);
+
+	m_screenshotModeActive = true;
+
+	// 3. 暂时禁用主窗口的一些快捷键，避免冲突
+	//    （Enter 确认 / Esc 退出 走 WarRoomView 的 keyPressEvent）
+	showMessage(QStringLiteral("框选模式：Enter 确认 · Esc 退出"));
+	m_view->setFocus();
+}
+
+// --------------------------------------------------------------------------
+void WarRoomMainWindow::exitScreenshotMode()
+{
+	if (!m_screenshotModeActive) return;
+
+	// 1. 删除临时矩形
+	if (m_screenshotRect) {
+		if (m_scene) m_scene->removeItem(m_screenshotRect);
+		delete m_screenshotRect;
+		m_screenshotRect = nullptr;
+	}
+
+	// 2. 恢复所有 item 的 flags
+	for (auto& pair : m_savedItemFlags) {
+		pair.first->setFlags(pair.second);
+	}
+	m_savedItemFlags.clear();
+
+	m_screenshotModeActive = false;
+}
+
+// --------------------------------------------------------------------------
+void WarRoomMainWindow::onScreenshotConfirm()
+{
+	if (!m_screenshotRect) { exitScreenshotMode(); return; }
+
+	// 拿到矩形的场景坐标 boundingRect（包含它自己的位置）
+	QRectF rect = m_screenshotRect->sceneBoundingRect();
+	if (rect.isEmpty() || rect.width() < 10 || rect.height() < 10) {
+		QMessageBox::warning(this, QStringLiteral("框选截图"),
+			QStringLiteral("框选区域太小，请调整后再确认。"));
+		return;
+	}
+
+	// 退出框选模式（删矩形、恢复 flags）——但**保存 rect 先**
+	QRectF savedRect = rect;
+	exitScreenshotMode();
+
+	// 弹管理窗口
+	ScreenshotDialog dlg(savedRect, this);
+
+	// 处理 saveRequested / copyRequested
+	if (dlg.exec() == QDialog::Accepted) {
+		exportSelectedAreaAsPng(savedRect, dlg.config(), dlg.savePath());
+	}
+}
+
+// --------------------------------------------------------------------------
+void WarRoomMainWindow::exportSelectedAreaAsPng(const QRectF& sceneRect,
+	const ScreenshotDialog::ExportConfig& cfg, const QString& savePath)
+{
+	if (!m_view) return;
+
+	qreal dpiScale;
+	if (cfg.mode == ScreenshotDialog::ExportConfig::CustomWidth
+		&& sceneRect.width() > 0) {
+		dpiScale = cfg.outputWidth / sceneRect.width();
+	} else {
+		dpiScale = cfg.dpiScale;
+	}
+
+	if (dpiScale < 0.5 || dpiScale > 8.0) {
+		QMessageBox::warning(this, QStringLiteral("导出图片"),
+			QStringLiteral("导出失败：分辨率参数不合法。"));
+		return;
+	}
+
+	// 超限警告（跳过复制到剪贴板的情况——剪贴板不需要用户额外确认）
+	auto info = m_view->estimateRenderInfo(sceneRect, dpiScale);
+	if (info.exceedsMax && !savePath.isEmpty()) {
+		const QString memStr = info.bytes >= 1024 * 1024 * 1024
+			? QStringLiteral("~%1 GB").arg(info.bytes / (1024.0 * 1024.0 * 1024.0), 0, 'f', 1)
+			: QStringLiteral("~%1 MB").arg(info.bytes / (1024.0 * 1024.0), 0, 'f', 0);
+		auto ret = QMessageBox::warning(this, QStringLiteral("导出图片"),
+			QStringLiteral("导出区域过大，预估将分配 <b>%1 内存</b>（%2×%3 物理像素）。<br>"
+				"导出过程可能较慢，且在内存不足时会失败或崩溃。<br>"
+				"<br><b>确定要继续吗？</b>")
+			.arg(memStr).arg(info.outW).arg(info.outH),
+			QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+		if (ret != QMessageBox::Yes) return;
+	}
+
+	QImage image = m_view->renderToImage(sceneRect, dpiScale);
+	if (image.isNull()) {
+		QMessageBox::warning(this, QStringLiteral("导出图片"),
+			QStringLiteral("导出失败：区域过大或内部错误。"));
+		return;
+	}
+
+	if (savePath.isEmpty()) {
+		// 复制到剪贴板（只能是位图，没有格式选择）
+		QApplication::clipboard()->setImage(image);
+		showMessage(QStringLiteral("已复制到剪贴板（%1×%2 px）")
+			.arg(image.width()).arg(image.height()));
+		return;
+	}
+
+	// 根据文件后缀判断格式
+	QString suffix = QFileInfo(savePath).suffix().toLower();
+	QString format = (suffix == "jpg" || suffix == "jpeg") ? "JPEG" : "PNG";
+
+	bool ok;
+	if (format == "JPEG") {
+		ok = image.save(savePath, "JPEG", 90);
+	} else {
+		ok = image.save(savePath, "PNG");
+	}
+
+	if (ok) {
+		showMessage(QStringLiteral("已保存 %1：%2 （%3×%4 px）")
+			.arg(format).arg(QFileInfo(savePath).fileName())
+			.arg(image.width()).arg(image.height()));
+	} else {
+		QMessageBox::critical(this, QStringLiteral("导出图片"),
+			QStringLiteral("保存失败，请检查目标路径是否有写入权限。"));
+	}
 }
 void WarRoomMainWindow::onTitleBarMinimize()
 {

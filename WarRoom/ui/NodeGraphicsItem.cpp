@@ -496,45 +496,66 @@ void NodeGraphicsItem::paint(QPainter* painter, const QStyleOptionGraphicsItem* 
 		painter->drawRoundedRect(rect, 8, 8);
 
 		if (m_editMode == EditMode::Preview) {
-			// 获取当前实际缩放等级：优先从 option->levelOfDetail，备选从 view transform
-			qreal currentZoom = 1.0;
-			//if (option) {
-			//	currentZoom = option->levelOfDetail;
-			//} else 
-			if (scene() && !scene()->views().isEmpty()) {
-				currentZoom = scene()->views().first()->transform().m11();
+			// render 管线（离屏截图/PDF 导出）：直接 drawContents，
+			// 不使用 pixmap 缓存（缓存的 devicePixelRatio 与 render painter
+			// 的 DPR 叠加会导致文字糊）。
+			//
+			// 判断方式：从 WarRoomView 拿显式标志 inRenderMode()，而不是
+			// scene()->views().isEmpty()——因为 scene->render() 不会断开
+			// scene 与 view 的关联，views() 永远返回非空。
+			bool isRenderMode = false;
+			if (scene()) {
+				for (QGraphicsView* v : scene()->views()) {
+					if (auto* wrv = qobject_cast<WarRoomView*>(v)) {
+						if (wrv->inRenderMode()) { isRenderMode = true; break; }
+					}
+				}
 			}
-			qreal currentDPR = painter->device()->devicePixelRatioF();
+			if (isRenderMode) {
+				painter->save();
+				painter->translate(m_textPadding, m_textPadding);
+				QRectF clipRect(0, 0, getWidth() - m_textPadding * 2, getHeight() - m_textPadding * 2);
+				m_previewDocument.drawContents(painter, clipRect);
+				painter->restore();
+			}
+			else {
+				// viewport 正常渲染：用 pixmap 缓存优化
+				qreal currentZoom = scene()->views().first()->transform().m11();
+				qreal currentDPR = 1.0;
+				if (painter && painter->device()) {
+					currentDPR = painter->device()->devicePixelRatioF();
+					if (currentDPR <= 0) currentDPR = painter->device()->devicePixelRatio();
+					if (currentDPR <= 0) currentDPR = 1.0;
+				}
 
-			if (cacheIsValid(currentZoom, currentDPR)) {
-				// 缓存有效：直接绘制缓存的 pixmap（使用 int 重载避免 QRectF 重载问题）
-				painter->drawPixmap(m_textPadding, m_textPadding, m_cachedPixmap);
-			} else {
-				// 缓存无效：检查缩放是否稳定
-				// 只有缩放稳定时才重建缓存，避免动画过程中频繁重建
-				constexpr qreal kZoomStableThreshold = 0.05;
-				bool zoomStable = qFuzzyIsNull(m_cachedZoom) ||
-					std::abs(currentZoom - m_cachedZoom) < kZoomStableThreshold;
+				if (cacheIsValid(currentZoom, currentDPR)) {
+					painter->drawPixmap(m_textPadding, m_textPadding, m_cachedPixmap);
+				}
+				else {
+					constexpr qreal kZoomStableThreshold = 0.05;
+					bool zoomStable = qFuzzyIsNull(m_cachedZoom) ||
+						std::abs(currentZoom - m_cachedZoom) < kZoomStableThreshold;
 
-				if (zoomStable) {
-					// 缩放稳定：重建缓存并使用
-					rebuildCachePixmap(currentZoom, currentDPR);
-					if (!m_cachedPixmap.isNull()) {
-						painter->drawPixmap(m_textPadding, m_textPadding, m_cachedPixmap);
-					} else {
+					if (zoomStable) {
+						rebuildCachePixmap(currentZoom, currentDPR);
+						if (!m_cachedPixmap.isNull()) {
+							painter->drawPixmap(m_textPadding, m_textPadding, m_cachedPixmap);
+						}
+						else {
+							painter->save();
+							painter->translate(m_textPadding, m_textPadding);
+							QRectF clipRect(0, 0, getWidth() - m_textPadding * 2, getHeight() - m_textPadding * 2);
+							m_previewDocument.drawContents(painter, clipRect);
+							painter->restore();
+						}
+					}
+					else {
 						painter->save();
 						painter->translate(m_textPadding, m_textPadding);
 						QRectF clipRect(0, 0, getWidth() - m_textPadding * 2, getHeight() - m_textPadding * 2);
 						m_previewDocument.drawContents(painter, clipRect);
 						painter->restore();
 					}
-				} else {
-					// 缩放不稳定（动画进行中）：直接绘制，不重建缓存
-					painter->save();
-					painter->translate(m_textPadding, m_textPadding);
-					QRectF clipRect(0, 0, getWidth() - m_textPadding * 2, getHeight() - m_textPadding * 2);
-					m_previewDocument.drawContents(painter, clipRect);
-					painter->restore();
 				}
 			}
 		}
